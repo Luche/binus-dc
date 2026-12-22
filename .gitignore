@@ -1,0 +1,14 @@
+# Local data: browser sessions and logs
+.env
+*.env
+profile*/
+logs/
+*.png
+*.html
+
+# Python / build
+.venv/
+__pycache__/
+dist/
+build/
+.DS_Store
