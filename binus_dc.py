@@ -3,13 +3,15 @@
 Goes to CMS > Course Development > Digital Content > Entry Digital Content Approval on acadservices, sets the
 running period and department, and for every course approves each item that is "Approved by Reviewer":
 ticks every component, writes OK in every comment and in the note, and clicks Approve.
-Sign-in reuses the binus-ae settings (BINUS email in ~/.binus-ae/config.env, password in the keychain).
+Run `binus-dc setup` once; see README.md.
 """
 
 import argparse
+import getpass
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -26,10 +28,17 @@ from playwright.sync_api import sync_playwright
 BASE = "https://acadservices.apps.binus.ac.id"
 MASTER = f"{BASE}/newLecturer/#/cms/entrydigitalcontentapprovalmaster"
 HOME = Path(os.getenv("BINUS_DC_HOME", "~/.binus-dc")).expanduser()
-AE_CONFIG = Path(os.getenv("BINUS_AE_HOME", "~/.binus-ae")).expanduser() / "config.env"
+CONFIG = HOME / "config.env"
 LOGS = HOME / "logs"
 PENDING = "Approved by Reviewer"
 TEXT = "OK"
+KEYRING = "binus-dc"
+# setup choice -> (Playwright engine, channel); "chrome" and "edge" drive the browser already installed
+BROWSERS = {"webkit": ("webkit", None), "chromium": ("chromium", None), "chrome": ("chromium", "chrome"),
+            "edge": ("chromium", "msedge")}
+if sys.platform == "win32":
+    del BROWSERS["webkit"]  # does not work on Windows
+DEFAULT_BROWSER = "webkit" if sys.platform == "darwin" else "chromium"
 
 log = logging.getLogger("binus_dc")
 
@@ -140,7 +149,8 @@ class Bot:
         end = time.time() + 30
         while not p.evaluate(JS_CHOOSE, ["DEPARTMENT", a.department]):
             if time.time() > end:
-                raise RuntimeError(f"Department not found: {a.department}")
+                names = p.locator('select[name="DEPARTMENT"] option').all_text_contents()
+                raise RuntimeError(f"Department not found: {a.department!r} (available: {', '.join(n.strip() for n in names)})")
             p.wait_for_timeout(500)
         self.settle()
         got = (p.evaluate(JS_SELECTED, "Period"), p.evaluate(JS_SELECTED, "DEPARTMENT"))
@@ -283,6 +293,9 @@ def handle_microsoft(page, email, password, tries):
         nxt.click() if nxt else pw.press("Enter")
         pw.wait_for(state="hidden", timeout=15000)
         return
+    if pw and not password and not tries["manual"]:
+        log.info("Type your Microsoft password in the browser window (and approve MFA if asked)...")
+        tries["manual"] = 1
     kmsi = page.get_by_text(re.compile(r"Stay signed in", re.I)).first
     if nxt and tries["kmsi"] < 3 and kmsi.count() and kmsi.is_visible():
         log.info("Microsoft: stay signed in -> Yes")
@@ -293,7 +306,7 @@ def handle_microsoft(page, email, password, tries):
 
 def login(page, email, password, timeout=300):
     page.goto(f"{BASE}/newDefault/login.html", wait_until="domcontentloaded")
-    tries = {"email": 0, "pw": 0, "kmsi": 0}
+    tries = {"email": 0, "pw": 0, "kmsi": 0, "manual": 0}
     waited = False
     end = time.time() + timeout
     while time.time() < end:
@@ -322,37 +335,106 @@ def saved_password(email):
     if "BINUS_PASSWORD" in os.environ:
         return os.environ["BINUS_PASSWORD"]
     try:
-        return keyring.get_password("binus-ae", f"fs:{email}") or ""
+        return keyring.get_password(KEYRING, f"fs:{email}") or ""
     except KeyringError:
         return ""
 
 
+# ---------- setup ----------
+
+def setup(args):
+    """Asks for every setting, or takes them from the options without asking (for scripts and AI agents)."""
+    interactive = not (args.email or args.browser or args.department or args.period)
+    if interactive and not sys.stdin.isatty():
+        sys.exit("No terminal to ask questions in. Use: binus-dc setup --email you@binus.ac.id "
+                 "--department \"Data Science\" --period \"2026, Even Semester\"")
+    cfg = {}
+    for key, flag, option, label, default in (
+        ("BINUS_DC_BROWSER", args.browser, "--browser", f"Browser ({', '.join(BROWSERS)})", DEFAULT_BROWSER),
+        ("BINUS_EMAIL", args.email, "--email", "BINUS email", ""),
+        ("BINUS_DC_DEPARTMENT", args.department, "--department", "Department, as written on the CMS page (e.g. Data Science)", ""),
+        ("BINUS_DC_PERIOD", args.period, "--period", 'Running period (e.g. "2026, Even Semester")', ""),
+    ):
+        value = current = (flag or os.getenv(key) or default).strip()
+        if interactive:
+            value = ""
+            while not value or (key == "BINUS_DC_BROWSER" and value not in BROWSERS):
+                value = input(f"{label} [{current}]: ").strip() or current
+                if key == "BINUS_DC_BROWSER":
+                    value = value.lower()
+        elif not value:
+            sys.exit(f"Missing {option}")
+        cfg[key] = value
+
+    browser = cfg["BINUS_DC_BROWSER"]
+    if browser not in BROWSERS:
+        sys.exit(f"Unknown browser {browser!r}. Use --browser with one of: {', '.join(BROWSERS)}")
+    if BROWSERS[browser][1]:
+        print(f"Using the {browser} browser already installed on this computer.")
+    else:
+        print(f"Installing the {browser} browser used for the automation...", flush=True)
+        if subprocess.run([sys.executable, "-m", "playwright", "install", browser]).returncode:
+            sys.exit(f"Could not install {browser}. Check the internet connection and run setup again.")
+
+    if interactive:
+        print("\nThe password is stored in the system keychain / Credential Manager, never in a file.")
+        pw = getpass.getpass("Microsoft password (Enter to keep the saved one, or to type it in the browser instead): ")
+        if pw:
+            try:
+                keyring.set_password(KEYRING, f"fs:{cfg['BINUS_EMAIL']}", pw)
+            except KeyringError as e:
+                print(f"Could not save the password ({e}); type it in the browser window instead.")
+
+    def quote(v):
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    CONFIG.write_text("".join(f"{k}={quote(v)}\n" for k, v in cfg.items()), encoding="utf-8")
+    CONFIG.chmod(0o600)
+    print(f"Settings saved to {CONFIG}")
+    print("Next: run `binus-dc --dry-run` to sign in once in the browser window and preview; it approves nothing.")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="binus-dc", description=__doc__.splitlines()[0])
-    ap.add_argument("--period", default="2026, Even Semester", help='e.g. "2027, odd", "2026 even" or "2026, Even Semester"')
-    ap.add_argument("--department", default="Data Science")
+    ap.add_argument("command", nargs="?", choices=["run", "setup"], default="run",
+                    help="setup = first-time configuration; asks questions unless settings are given as options (default: run)")
+    ap.add_argument("--period", help='e.g. "2027, odd", "2026 even" or "2026, Even Semester" (default: from setup)')
+    ap.add_argument("--department", help="Department as written on the CMS page (default: from setup)")
+    ap.add_argument("--email", help="BINUS email (default: from setup)")
+    ap.add_argument("--browser", choices=list(BROWSERS), help="Default: from setup")
     ap.add_argument("--course", help="Only courses whose name contains this text")
     ap.add_argument("--limit", type=int, default=0, help="At most N items per course")
     ap.add_argument("--dry-run", action="store_true", help="Fill the form but never click Approve")
-    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--headless", action="store_true", help="No browser window (only once you are signed in)")
     args = ap.parse_args()
 
-    load_dotenv(AE_CONFIG)
-    HOME.mkdir(parents=True, exist_ok=True)
+    sys.stdout.reconfigure(errors="replace")  # Windows pipes use a legacy code page
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    load_dotenv(CONFIG)
+    if args.command == "setup":
+        setup(args)
+        return
+    email = (args.email or os.getenv("BINUS_EMAIL", "")).strip()
+    args.department = args.department or os.getenv("BINUS_DC_DEPARTMENT")
+    args.period = args.period or os.getenv("BINUS_DC_PERIOD")
+    if not (email and args.department and args.period):
+        sys.exit("Not set up yet. Run: binus-dc setup")
+    browser = args.browser or os.getenv("BINUS_DC_BROWSER") or DEFAULT_BROWSER
+    if browser not in BROWSERS:
+        sys.exit(f"Unknown browser {browser!r}. Run: binus-dc setup")
+    engine, channel = BROWSERS[browser]
     LOGS.mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         handlers=[logging.StreamHandler(sys.stdout),
-                                  logging.FileHandler(LOGS / f"{datetime.now():%Y-%m-%d}.log")])
-    email = os.getenv("BINUS_EMAIL", "").strip()
-    if not email:
-        sys.exit("BINUS_EMAIL not set (run `binus-ae setup` or export BINUS_EMAIL).")
-    browser = os.getenv("BINUS_AE_BROWSER", "webkit").strip() or "webkit"
-    engine, channel = {"webkit": ("webkit", None), "chromium": ("chromium", None), "chrome": ("chromium", "chrome")}[browser]
+                                  logging.FileHandler(LOGS / f"{datetime.now():%Y-%m-%d}.log", encoding="utf-8")])
 
     with sync_playwright() as pw:
-        ctx = getattr(pw, engine).launch_persistent_context(
-            str(HOME / f"profile-{browser}"), channel=channel, headless=args.headless,
-            viewport={"width": 1440, "height": 900})
+        try:
+            ctx = getattr(pw, engine).launch_persistent_context(
+                str(HOME / f"profile-{browser}"), channel=channel, chromium_sandbox=True, headless=args.headless,
+                viewport={"width": 1440, "height": 900})
+        except PWError as e:
+            sys.exit(f"Could not start the browser (close other binus-dc windows, or run `binus-dc setup`): {str(e).splitlines()[0]}")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.set_default_timeout(30000)
         bot = Bot(page, args)
