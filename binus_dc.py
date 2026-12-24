@@ -8,6 +8,7 @@ Run `binus-dc setup` once; see README.md.
 
 import argparse
 import getpass
+import json
 import logging
 import os
 import re
@@ -41,6 +42,24 @@ if sys.platform == "win32":
 DEFAULT_BROWSER = "webkit" if sys.platform == "darwin" else "chromium"
 
 log = logging.getLogger("binus_dc")
+json_mode = False
+
+
+def emit(event, **data):
+    if json_mode:
+        print(json.dumps({"event": event, **data}), flush=True)
+
+
+def first_line(e):
+    return str(e).splitlines()[0] if str(e) else type(e).__name__
+
+
+# Number to enter in Authenticator: the known elements (after a password, phone sign-in), else any text of exactly two digits.
+JS_NUMBER = r"""() => {
+  const show = e => e && e.offsetParent !== null && /^\d{2}$/.test(e.innerText.trim()) ? e.innerText.trim() : null;
+  return show(document.querySelector('#idRichContext_DisplaySign')) || show(document.querySelector('#idRemoteNGC_DisplaySign'))
+    || [...document.querySelectorAll('body *')].filter(e => !e.children.length && e.innerText !== undefined).map(show).find(Boolean) || null;
+}"""
 
 JS_SETTLED = r"""() => {
   if (window.jQuery && jQuery.active > 0) return false;
@@ -105,6 +124,7 @@ class Bot:
         self.page = page
         self.args = args
         self.dialogs: list[str] = []
+        self.reported = set()
         self.stats = {"approved": 0, "skipped": 0, "errors": 0}
         page.on("dialog", self._on_dialog)
 
@@ -115,6 +135,16 @@ class Bot:
             d.accept()
         except PWError:
             pass
+
+    def item_id(self, course, item):
+        """role|section|period|course|title|submit date: an item submitted again no longer matches."""
+        return "|".join(["hod", "digital content", self.args.period, course, item["title"], item["date"].strip()])
+
+    def report(self, course, item, result, reason=""):
+        id = self.item_id(course, item)
+        self.reported.add(id)
+        emit("item", id=id, result=result, role="hod", section="digital content", period=self.args.period, student="",
+             name=course, label=item["title"], reason=reason)
 
     def settle(self, timeout=60000):
         p = self.page
@@ -178,15 +208,18 @@ class Bot:
 
     # ---------- one item ----------
 
-    def approve_item(self, item):
+    def approve_item(self, course, item):
         p = self.page
         title = item["title"]
         row = p.locator("#tblSubmission tbody tr").filter(
             has=p.locator("td.title", has_text=re.compile(rf"^\s*{re.escape(title)}\s*$"))).filter(
             has=p.locator("td.status", has_text=PENDING))
+        if self.args.items is not None and item["date"].strip():
+            row = row.filter(has=p.locator("td.submitDate", has_text=item["date"].strip()))
         if not row.count():
             log.warning("    %s: row not found", title)
             self.stats["errors"] += 1
+            self.report(course, item, "failed", "row not found")
             return
         row.first.locator("a.view").click()
         self.settle()
@@ -195,6 +228,7 @@ class Bot:
         if approvals.get("Reviewer") != "Approved" or approvals.get("Head Of Department") not in ("-", ""):
             log.info("    %s: skipped (approvals: %s)", title, approvals)
             self.stats["skipped"] += 1
+            self.report(course, item, "skipped", "not waiting for the Head of Department")
             return
         hod = p.locator("#tblApproval tr.approval-item:visible").filter(has_text="Head Of Department")
         hod.locator("a.edit").first.click()
@@ -205,6 +239,7 @@ class Bot:
         if self.args.dry_run:
             log.info("    %s: would approve (dry run)", title)
             self.stats["approved"] += 1
+            self.report(course, item, "pending")
             return
         before = len(self.dialogs)
         p.locator("#btnApprove").click()
@@ -220,11 +255,15 @@ class Bot:
             raise RuntimeError(f"status did not change after Approve (popups: {self.dialogs[before:]})")
         log.info("    %s: approved", title)
         self.stats["approved"] += 1
+        self.report(course, item, "approved")
 
     def run(self):
         courses = self.open_master()
         if self.args.course:
             courses = [c for c in courses if self.args.course.lower() in c["course"].lower()]
+        if self.args.items is not None:
+            courses = [c for c in courses if any(i.startswith(self.item_id(c["course"], {"title": "", "date": ""})[:-1])
+                                                 for i in self.args.items)]
         log.info("%d course(s) for %s / %s", len(courses), self.args.period, self.args.department)
         for c in courses:
             course = c["course"]
@@ -233,20 +272,24 @@ class Bot:
             except Exception as e:
                 log.error("%s: could not open (%s)", course, e)
                 self.stats["errors"] += 1
+                emit("error", message=f"{course}: could not open ({first_line(e)})")
                 continue
             items = self.page.evaluate(JS_ITEMS)
             pending = [i for i in items if i["status"] == PENDING]
             other = sorted({i["status"] for i in items if i["status"] not in (PENDING, "Completed")})
             log.info("%s: %d item(s), %d awaiting HoD%s", course, len(items), len(pending),
                      f"; other statuses: {', '.join(other)}" if other else "")
+            if self.args.items is not None:
+                pending = [i for i in pending if self.item_id(course, i) in self.args.items]
             if self.args.limit:
                 pending = pending[: self.args.limit]
             for item in pending:
                 try:
-                    self.approve_item(item)
+                    self.approve_item(course, item)
                 except Exception as e:
-                    log.error("    %s: %s", item["title"], str(e).splitlines()[0])
+                    log.error("    %s: %s", item["title"], first_line(e))
                     self.stats["errors"] += 1
+                    self.report(course, item, "failed", f"{first_line(e)}; check it on the site")
                 if item is not pending[-1]:
                     self.open_course(course)
 
@@ -269,6 +312,11 @@ def handle_microsoft(page, email, password, tries):
         loc = page.locator(sel).first
         return loc if loc.count() and loc.is_visible() else None
 
+    number = page.evaluate(JS_NUMBER)
+    if number and tries.get("mfa") != number:
+        tries["mfa"] = number
+        log.info("Microsoft: enter %s in the Authenticator app", number)
+        emit("mfa", number=number)
     tile = vis(f'[data-test-id="{email}"]') or vis(f'#tilesHolder :text("{email}")')
     if tile:
         log.info("Microsoft: picking account tile")
@@ -283,10 +331,19 @@ def handle_microsoft(page, email, password, tries):
         tries["email"] += 1
         em.fill(email)
         nxt.click() if nxt else em.press("Enter")
-        page.locator(pw_sel).first.wait_for(timeout=15000)
+        end = time.time() + 15
+        while time.time() < end and not vis(pw_sel) and not page.evaluate(JS_NUMBER):  # phone sign-in skips the password
+            page.wait_for_timeout(250)
         return
     pw = vis(pw_sel)
-    if pw and password and tries["pw"] < 2:
+    if pw and tries["pw"]:  # one attempt only: repeated wrong passwords lock the account
+        page.wait_for_timeout(2000)
+        if vis(pw_sel):
+            errors = page.locator("[role=alert]:visible, [id*=Error]:visible").all_inner_texts()
+            reason = " ".join(dict.fromkeys(e.strip() for e in errors if e.strip()))
+            raise RuntimeError(f"Microsoft did not accept the password: {reason or 'no reason shown'}")
+        return
+    if pw and password:
         log.info("Microsoft: entering password")
         tries["pw"] += 1
         pw.fill(password)
@@ -406,7 +463,20 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="At most N items per course")
     ap.add_argument("--dry-run", action="store_true", help="Fill the form but never click Approve")
     ap.add_argument("--headless", action="store_true", help="No browser window (only once you are signed in)")
+    ap.add_argument("--json", action="store_true", help="Print progress as JSON lines (for scripts); the log file is unchanged")
+    ap.add_argument("--items", metavar="FILE", help="Handle only the item IDs in this JSON file (a list, from --dry-run --json)")
     args = ap.parse_args()
+    global json_mode
+    json_mode = args.json
+    if args.items:
+        if args.course or args.limit or args.period:
+            ap.error("--items cannot be combined with --course, --limit or --period")
+        args.items = json.loads(Path(args.items).read_text(encoding="utf-8"))
+        if not isinstance(args.items, list) or not all(isinstance(i, str) and i.count("|") >= 5 for i in args.items):
+            ap.error("--items: the file must hold a JSON list of item IDs")
+        if len({i.split("|")[2] for i in args.items}) != 1:
+            ap.error("--items: all items must be from one running period")
+        args.period = args.items[0].split("|")[2]
 
     sys.stdout.reconfigure(errors="replace")  # Windows pipes use a legacy code page
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -425,24 +495,43 @@ def main():
     engine, channel = BROWSERS[browser]
     LOGS.mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
-                        handlers=[logging.StreamHandler(sys.stdout),
+                        handlers=[*([] if json_mode else [logging.StreamHandler(sys.stdout)]),
                                   logging.FileHandler(LOGS / f"{datetime.now():%Y-%m-%d}.log", encoding="utf-8")])
+    pac = os.getenv("BINUS_DC_PAC")  # proxy rules (PAC file URL); only the full Chromium supports them, not the headless shell
+    if pac:
+        channel = channel or "chromium"
 
     with sync_playwright() as pw:
         try:
             ctx = getattr(pw, engine).launch_persistent_context(
-                str(HOME / f"profile-{browser}"), channel=channel, chromium_sandbox=True, headless=args.headless,
+                str(HOME / f"profile-{browser}"), channel=channel,
+                chromium_sandbox=os.getenv("BINUS_DC_SANDBOX") != "0", headless=args.headless,
+                args=[f"--proxy-pac-url={pac}"] if pac else [],
                 viewport={"width": 1440, "height": 900})
         except PWError as e:
             sys.exit(f"Could not start the browser (close other binus-dc windows, or run `binus-dc setup`): {str(e).splitlines()[0]}")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.set_default_timeout(30000)
         bot = Bot(page, args)
+        finished = signed_in = False
         try:
             login(page, email, saved_password(email))
+            signed_in = True
+            emit("login", role="hod", ok=True)
             bot.run()
+            finished = True
+        except Exception as e:
+            emit("error", message=first_line(e)) if signed_in else emit("login", role="hod", ok=False, reason=first_line(e))
+            raise
         finally:
             log.info("Done%s: %s", " (dry run)" if args.dry_run else "", bot.stats)
+            for i in args.items or []:
+                if i not in bot.reported:
+                    _, section, period, course, title = i.split("|", 4)
+                    emit("item", id=i, result="skipped" if finished else "failed", role="hod", section=section, period=period, student="",
+                         name=course, label=title.rsplit("|", 1)[0], reason="no longer pending" if finished else "not reached")
+            emit("summary", dry_run=args.dry_run, text=str(bot.stats), errors=bot.stats["errors"], login_failed=[] if signed_in else ["HOD"],
+                 tracker="")
             ctx.close()
     sys.exit(1 if bot.stats["errors"] else 0)
 

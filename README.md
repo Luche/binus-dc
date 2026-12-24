@@ -68,6 +68,10 @@ binus-dc                      # approve everything that is waiting
 | `--department NAME` | Another department, for this run only. |
 | `--browser NAME` | Another browser, for this run only. |
 | `--headless` | No browser window (only once you are signed in). |
+| `--json` | Print progress as JSON lines, for scripts. With `--dry-run`, lists every pending item with an ID. |
+| `--items FILE` | Handle only the item IDs in this JSON file (a list). Items submitted again or no longer pending are skipped. |
+
+In a container, `BINUS_DC_SANDBOX=0` turns off Chromium's sandbox and `BINUS_DC_PAC` sets the URL of a proxy rules (PAC) file.
 
 The Microsoft sign-in is remembered between runs.
 
